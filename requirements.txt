@@ -5,3 +5,4 @@ pytesseract
 opencv-python-headless
 numpy
 gunicorn
+uvicorn-worker
