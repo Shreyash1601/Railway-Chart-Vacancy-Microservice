@@ -4,3 +4,4 @@ playwright>=1.40
 pytesseract
 opencv-python-headless
 numpy
+gunicorn
