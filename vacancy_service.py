@@ -1,4 +1,5 @@
 
+import logging
 import os
 import secrets
 import shutil
@@ -8,11 +9,14 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException
+from playwright.sync_api import sync_playwright
 from pydantic import BaseModel
 
-from railjournal_vacancy import IST, VacancyError, get_berths
+from railjournal_vacancy import IST, SITE_URL, VacancyError, get_berths
 
 API_KEY = os.getenv("SERVICE_API_KEY")
+DEBUG = os.getenv("DEBUG_ERRORS") == "1"  # turn on only while fixing a problem
+log = logging.getLogger("uvicorn.error")   # shows up in the server log
 TYPE_NAMES = {"L": "Lower", "M": "Middle", "U": "Upper", "R": "Side lower", "P": "Side upper"}
 
 app = FastAPI(title="Vacant Berth Service", version="1.0")
@@ -28,6 +32,37 @@ class VacancyRequest(BaseModel):
 
 def fail(status, message):
     raise HTTPException(status_code=status, detail=message)
+
+
+def reason(error):
+    """The error itself, for the log and for DEBUG_ERRORS replies."""
+    return f"{type(error).__name__}: {error}"[:800]
+
+
+@app.get("/")
+def home():
+    return {"service": "Vacant Berth Service", "docs": "/docs"}
+
+
+@app.get("/health/browser")
+def browser_health():
+    """Can this server start Chromium and open the chart site? Only with DEBUG_ERRORS=1."""
+    if not DEBUG:
+        fail(404, "Not Found")
+    step = "start Chromium"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            step = "open the chart site"
+            page = browser.new_page()
+            response = page.goto(SITE_URL.format(train="12182"), wait_until="domcontentloaded", timeout=60_000)
+            found = {"site_status": response.status if response else None, "page_title": page.title(),
+                     "form_found": page.locator("#today-form").count() > 0}
+            browser.close()
+    except Exception as error:
+        log.exception("Browser check failed")
+        return {"ok": False, "failed_at": step, "error": reason(error)}
+    return {"ok": found["form_found"], **found}
 
 
 @app.get("/health")
@@ -58,7 +93,11 @@ def vacancy(request: VacancyRequest, x_api_key: Optional[str] = Header(None)):
         text = str(error).split(" (see ")[0]  # leave out local file paths
         if "not in the station list" in text or "class to filter" in text:
             fail(404, text)
-        fail(502, "Could not get the chart. It may not be prepared yet.")
+        log.warning("Search failed: %s", error)
+        fail(502, text if DEBUG else "Could not get the chart. It may not be prepared yet.")
+    except Exception as error:  # e.g. Chromium not installed
+        log.exception("Unexpected error")
+        fail(500, reason(error) if DEBUG else "Internal error. See the server log.")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         browser_slot.release()
